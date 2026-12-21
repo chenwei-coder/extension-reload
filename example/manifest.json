@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "extension_reload · 本地验证",
+  "version": "1.0.0",
+  "action": {},
+  "description": "只用于验证开发扩展更新。",
+  "background": {
+    "service_worker": "background.js"
+  }
+}

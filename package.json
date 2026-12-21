@@ -1,0 +1,24 @@
+{
+  "name": "extension_reload",
+  "version": "1.0.0",
+  "license": "BSD-2-Clause",
+  "private": true,
+  "description": "通过本机命令或 MCP 重载指定的 Chrome 与 Edge 开发扩展",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:browser": "node test/browser.mjs",
+    "mcp": "node src/mcp.mjs",
+    "reload": "node src/cli.mjs reload"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1"
+  }
+}
