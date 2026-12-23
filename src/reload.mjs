@@ -1,4 +1,4 @@
-import { bundle } from './bundle.mjs';
+import { bundle, validVersion } from './bundle.mjs';
 import { exclusive, publish, saveState, signalBrowser } from './project.mjs';
 import { openReceipts } from './receipts.mjs';
 import { ReloadError } from './errors.mjs';
@@ -19,6 +19,7 @@ export async function reload(name, { timeoutMs = 48000, signal } = {}) {
     const { promise, resolve, reject } = Promise.withResolvers();
     let done = false;
     let otherProfile = false;
+    let mismatchedVersion;
     function stop(error) {
       if (done) return;
       done = true;
@@ -26,10 +27,15 @@ export async function reload(name, { timeoutMs = 48000, signal } = {}) {
     }
     function unavailable() {
       if (project.state.pending) {
+        if (mismatchedVersion) {
+          return new ReloadError('UNCONFIRMED', '新后台报告的运行版本为 ' + mismatchedVersion +
+            '，目标版本为 ' + project.state.pending.version + '。请在扩展管理页重新加载该开发副本，再核对原更新。');
+        }
         return new ReloadError('UNCONFIRMED', '上次更新尚未核实，请检查扩展管理页的加载错误或手动重载该开发副本，再执行同一命令核对。');
       }
       if (otherProfile) return new ReloadError('WRONG_PROFILE', '仅收到其他浏览器配置的回执，请打开已配对的浏览器。');
-      return new ReloadError('OFFLINE', '未收到开发副本的响应，请检查目标浏览器已打开并加载了登记目录。');
+      return new ReloadError('OFFLINE', '未收到 [DEV ' + name + ']（扩展 ID ' + project.id +
+        '）的响应。请在扩展管理页核对 ID，并确认已启用登记的开发副本目录。');
     }
     function receive(report, request) {
       if (done) return;
@@ -40,7 +46,10 @@ export async function reload(name, { timeoutMs = 48000, signal } = {}) {
       }
       try {
         if (pending) {
-          if (report.build !== pending.build || report.boot === pending.boot || report.version !== pending.version) {
+          if (report.build !== pending.build || report.boot === pending.boot) return 'wait';
+          // 重新启用扩展时可能运行新脚本却仍使用旧清单。继续等待匹配的版本，超时后报告差异。
+          if (report.version !== pending.version) {
+            if (validVersion(report.version)) mismatchedVersion = report.version;
             return 'wait';
           }
           saveState(project, { profile, confirmed: report.build });
@@ -64,18 +73,27 @@ export async function reload(name, { timeoutMs = 48000, signal } = {}) {
     const endpoint = await openReceipts(project.id, timeoutMs, receive);
     const timer = setTimeout(() => stop(unavailable()), timeoutMs);
     const cancel = () => stop(project.state.pending ? unavailable() : new ReloadError('CANCELLED', '已取消本次等待。'));
+    let writing;
     try {
       if (signal?.aborted) cancel();
       else {
         signal?.addEventListener('abort', cancel, { once: true });
-        signalBrowser(project, endpoint.signal);
+        writing = signalBrowser(project, endpoint.signal).then(() => true, (error) => {
+          stop(error);
+          return false;
+        });
       }
       return await promise;
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', cancel);
-      try { signalBrowser(project, {}); }
-      finally { await endpoint.close(); }
+      try {
+        // 先等写入结束，取消时清空操作也不会和初次写入交错。
+        if (await writing) {
+          try { await signalBrowser(project, {}); }
+          catch { /* 端口关闭后旧信号失效，清空失败不改变已知更新结果。 */ }
+        }
+      } finally { await endpoint.close(); }
     }
   });
 }

@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { prepareContentProbe, verifyStability } from './stability.mjs';
+import { nextPatch, prepareContentProbe, verifyStability } from './stability.mjs';
 
 // 只在一次性测试配置中装入两个独立扩展，测试进程退出时由 Playwright 关闭浏览器。
 const root = mkdtempSync(path.join(tmpdir(), 'extension_reload_check_'));
@@ -59,8 +59,8 @@ writeFileSync(path.join(other, 'rules.json'), JSON.stringify([{ id: 1, action: {
 writeFileSync(path.join(other, 'worker/main.js'), "import { label } from './label.js'; chrome.action.setTitle({title: label});");
 const label = path.join(other, 'worker/label.js');
 writeFileSync(label, "export const label = 'unchanged';");
-const first = await cli('register', 'sample', source);
-const second = await cli('register', 'counter', other);
+const first = { ...await cli('register', 'sample', source), source };
+const second = { ...await cli('register', 'counter', other), source: other };
 assert.notEqual(first.id, second.id);
 const restart = process.argv.includes('--restart');
 const profile = restart ? path.join(root, 'test-profile') : '';
@@ -69,32 +69,68 @@ let context = await chromium.launchPersistentContext(profile, {
   args: ['--enable-extensions', '--enable-unsafe-extension-debugging', '--no-first-run', '--disable-background-networking'],
 });
 const client = new Client({ name: 'extension_reload_test', version: '1.0.0' });
-const changes = [];
-async function checkTitle(project, expected) {
+const builds = new Set();
+const versions = new Map();
+const counts = { upgrades: 0, sameVersion: 0, confirmedPrevious: 0 };
+
+function manifestVersion(folder) {
+  return JSON.parse(readFileSync(path.join(folder, 'manifest.json'), 'utf8')).version;
+}
+
+/** 从目标后台独立读取运行版本，避免仅凭文件或回执判定升级成功。 */
+async function readExtension(project) {
   const matches = (worker) => worker.url().startsWith('chrome-extension://' + project.id + '/');
   const worker = context.serviceWorkers().find(matches) ??
     await context.waitForEvent('serviceworker', { predicate: matches, timeout: 15000 });
-  const title = await worker.evaluate(() => chrome.action.getTitle({}));
-  assert.equal(title, expected);
-  return worker;
+  const runtime = await worker.evaluate(async () => ({
+    id: chrome.runtime.id, version: chrome.runtime.getManifest().version, title: await chrome.action.getTitle({}),
+  }));
+  assert.equal(runtime.id, project.id);
+  return { worker, ...runtime };
+}
+
+async function checkExtension(project, version, title) {
+  const runtime = await readExtension(project);
+  assert.equal(runtime.version, version, project.project + ' 运行版本不一致');
+  assert.equal(runtime.title, title);
+  return runtime.worker;
+}
+function changeCounter(title, version) {
+  const manifestPath = path.join(other, 'manifest.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  writeFileSync(manifestPath, JSON.stringify({ ...manifest, version }));
+  writeFileSync(label, 'export const label = ' + JSON.stringify(title) + ';');
 }
 async function update(project, version, title, method, status = 'reloaded') {
+  const previous = versions.get(project.id) ?? project.version;
+  assert.equal(manifestVersion(project.source), version);
   const before = Date.now();
   let data;
   if (method === 'cli') data = await cli('reload', project.project);
   else {
     const reply = await client.callTool({ name: 'extension_reload', arguments: { project: project.project } });
+    assert.ok(!reply.isError, reply.content[0].text);
     data = JSON.parse(reply.content[0].text);
   }
+  assert.equal(data.ok, true);
+  assert.equal(data.project, project.project);
   assert.equal(data.status, status, JSON.stringify(data));
   assert.equal(data.id, project.id);
   assert.equal(data.version, version);
-  assert.ok(!changes.includes(data.build));
-  changes.push(data.build);
-  await checkTitle(project, title);
+  assert.equal(manifestVersion(project.extension), version);
+  assert.ok(data.build && !builds.has(data.build));
+  await checkExtension(project, version, title);
+  builds.add(data.build);
+  if (status === 'confirmed_previous') counts.confirmedPrevious++;
+  else if (version === previous) counts.sameVersion++;
+  else {
+    assert.equal(version, nextPatch(previous));
+    counts.upgrades++;
+  }
+  versions.set(project.id, version);
   const elapsedMs = Date.now() - before;
-  if (!title.startsWith('cycle-')) console.log(JSON.stringify({ method, project: project.project, version, title, status, elapsedMs }));
-  return { ...data, elapsedMs };
+  console.log(JSON.stringify({ method, project: project.project, previous, version, title, status, build: data.build, elapsedMs }));
+  return { ...data, previous, elapsedMs };
 }
 try {
   console.log(JSON.stringify({ engine: context.browser().version(), exe, root }));
@@ -118,8 +154,8 @@ try {
   await cdp.detach();
   await manager.close();
   if (restart) {
-    await checkTitle(first, 'first');
-    await checkTitle(second, 'unchanged');
+    await checkExtension(first, '1.0.0', 'first');
+    await checkExtension(second, '2.0.0', 'unchanged');
     // 临时装载只供本次调试。先让扩展自行完成一次开发目录重载再检查重启。
     await update(first, '1.0.0', 'first', 'cli');
     await update(second, '2.0.0', 'unchanged', 'cli');
@@ -130,14 +166,26 @@ try {
     });
     console.log('浏览器已使用原测试配置重新启动');
   }
-  await checkTitle(first, 'first');
-  const idle = await checkTitle(second, 'unchanged');
+  await checkExtension(first, '1.0.0', 'first');
+  const idle = await checkExtension(second, '2.0.0', 'unchanged');
   await client.connect(await transport());
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((t) => t.name), ['extension_reload']);
-  for (const args of [{project:'../foo'}, {project:'sample', path:'extra'}, {project:'absent'}]) {
-    const bad = await client.callTool({ name: 'extension_reload', arguments: args });
-    assert.equal(bad.isError, true);
+  assert.deepEqual(tools.map((t) => t.name), ['extension_reload', 'extension_reload_status']);
+  for (const { project } of [first, second]) {
+    assert.ok(!JSON.stringify(tools).includes(project), '工具定义不应包含本机登记的别名');
+  }
+  const inspection = await client.callTool({
+    name: 'extension_reload_status', arguments: { project: 'sample' },
+  });
+  const inspected = JSON.parse(inspection.content[0].text);
+  assert.equal(inspected.project, 'sample');
+  assert.equal(inspected.sourceChanged, false);
+  assert.equal(inspected.recordedBrowserState, restart ? 'confirmed' : 'unrecorded');
+  for (const name of ['extension_reload', 'extension_reload_status']) {
+    for (const args of [{ project: '../foo' }, { project: 'sample', path: 'extra' }, { project: 'absent' }]) {
+      const bad = await client.callTool({ name, arguments: args });
+      assert.equal(bad.isError, true);
+    }
   }
   change('second', '1.0.0');
   await update(first, '1.0.0', 'second', 'cli');
@@ -145,21 +193,23 @@ try {
     change(title, '1.0.1');
     await update(first, '1.0.1', title, 'mcp');
   }
-  assert.equal(await checkTitle(second, 'unchanged'), idle);
-  writeFileSync(label, "export const label = 'changed';");
+  assert.equal(await checkExtension(second, '2.0.0', 'unchanged'), idle);
+  changeCounter('changed', '2.0.0');
   await update(second, '2.0.0', 'changed', 'mcp');
-  writeFileSync(label, "export const label = 'again';");
+  changeCounter('again', '2.0.0');
   await update(second, '2.0.0', 'again', 'mcp');
-  await checkTitle(first, 'fourth');
+  await checkExtension(first, '1.0.1', 'fourth');
   if (stability) {
-    await verifyStability({ context, first, second, source, edge, change, label, update, checkTitle, env });
+    await verifyStability({ context, first, second, edge, change, changeCounter, update, checkExtension, readExtension, env });
   }
   if (process.argv.includes('--idle')) {
     console.log('等待浏览器空闲周期');
     await delay(36000);
-    change('idle', '1.0.2');
-    await update(first, '1.0.2', 'idle', 'mcp');
+    const idleVersion = nextPatch(versions.get(first.id));
+    change('idle', idleVersion);
+    await update(first, idleVersion, 'idle', 'mcp');
   }
+  console.log(JSON.stringify(counts));
   console.log('PASS');
 } finally {
   await client.close();

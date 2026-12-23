@@ -18,7 +18,7 @@ function invalid(message) {
   throw new ReloadError('INVALID_SOURCE', message);
 }
 
-function validVersion(value) {
+export function validVersion(value) {
   return typeof value === 'string' && /^(?:0|[1-9]\d{0,4})(?:\.(?:0|[1-9]\d{0,4})){0,3}$/.test(value) &&
     value.split('.').every((part) => Number(part) <= 65535) && /[1-9]/.test(value);
 }

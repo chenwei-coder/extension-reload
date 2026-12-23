@@ -22,39 +22,40 @@
 
 返回 `ok: true` 和 `status: "reloaded"` 表示本次新后台已启动。`confirmed_previous` 只确认上一次更新。用 `node 'src/cli.mjs' 'list'` 查看已登记的别名。
 
-## 目录说明
+**升级验收以浏览器实际运行的扩展版本为准。** 修改目标扩展的 `manifest.json` 并构建后，核对返回的 `id` 和 `version`。日常调试可同版本重载。刷新网页只辅助验证内容脚本，详见[连续升版测试](docs/stability.md)。
 
-| 目录 | 用途 | 提交到 Git |
-| --- | --- | --- |
-| [src/](src/) | 命令行、MCP 服务和重载逻辑 | 是 |
-| [example/](example/) | 可直接试跑的最小扩展，浏览器测试也会用到 | 是 |
-| [test/](test/) | 单元测试和隔离浏览器测试 | 是 |
-| [docs/](docs/) | 使用说明、排障步骤和测试记录 | 是 |
-| `projects/` | 登记时生成，保存本机源路径、开发副本和浏览器配对状态 | 否 |
-| `node_modules/` | npm 安装的依赖 | 否 |
+请在原项目中修改源码。`projects/<别名>/extension/` 是可替换的开发副本，有独立的 ID 和存储。建议每个浏览器配置使用不同别名。`projects/` 和 `node_modules/` 不提交到 Git。
 
-请在原项目中修改源码。浏览器从 `projects/<别名>/extension/` 加载开发副本，重载时会替换该目录。开发副本有独立的扩展 ID 和存储，建议每个别名只用于一个浏览器配置。
+## 使用 MCP
 
-## 接入 Codex（可选）
+`extension_reload` 通过标准 stdio 在本机运行。Codex 和 Claude Code 均可按当前 Windows 用户全局配置，跨项目使用。
 
-### 直接复制到 AGENTS.md
+| 工具 | 用途 |
+| --- | --- |
+| `extension_reload` | 重载指定开发副本，返回运行版本和构建标识 |
+| `extension_reload_status` | 只读比较源码与开发副本，查看上次后台回执 |
 
-在扩展项目根目录创建 `AGENTS.md`，复制[模板全文](AGENTS.md)进去。已有同名文件时，追加到末尾即可。打开新的 Codex 会话，输入「接入并更新当前扩展，核对浏览器加载的版本」。能运行本机命令的客户端可直接使用 CLI。
+两个工具都只接受已登记的别名，例如 `{ "project": "demo" }`。工具说明不列出本机项目。
 
-### 使用 MCP
-
-在工具目录执行一次。服务启动时会向客户端列出本机登记的别名，建议使用不含个人信息的名称。
+在仓库目录执行一次依赖安装，再为需要的客户端添加服务。已配置的客户端可直接执行对应的 `get` 命令核对。
 
 ```powershell
 npm.cmd ci --ignore-scripts
-codex mcp add 'extension_reload' -- (Get-Command 'node').Source (Resolve-Path -LiteralPath 'src/mcp.mjs').Path
+$node = (Get-Command 'node').Source
+$server = (Resolve-Path -LiteralPath 'src/mcp.mjs').Path
+
+codex mcp add 'extension_reload' -- $node $server
 codex mcp get 'extension_reload'
+
+claude mcp add --scope 'user' 'extension_reload' -- $node $server
+claude mcp get 'extension_reload'
 ```
 
-接入后，调用 `extension_reload` 时只需传入 `{ "project": "demo" }`。首次登记和加载步骤与上面相同。
+配置后重启客户端会话。其他 stdio 客户端可使用相同的 Node.js 和服务入口绝对路径。需要自动接入流程时，把 [AGENTS.md 模板](AGENTS.md) 追加到扩展项目的 `AGENTS.md`。
 
 ## 刷新一次后仍然是旧代码怎么办
 
+- 在工具目录运行 `node 'src/cli.mjs' 'status' 'demo'`，对比登记的源目录和磁盘上的开发副本，查看有没有后台确认记录。这一步不会重载浏览器。
 - 后台已更新但页面没变时，先保存输入，再刷新受影响的网页或重新打开扩展弹窗。
 - 改了代码但 `sourceSha256` 没变时，核对构建输出和登记路径，确认改动已写入目标目录。
 - 返回 `UNCONFIRMED` 时，先检查扩展管理页中的加载错误，修复后用同一别名核对原更新，避免循环重试。

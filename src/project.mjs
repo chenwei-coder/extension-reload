@@ -1,8 +1,10 @@
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync,
   renameSync, rmSync, writeFileSync } from 'node:fs';
+import { rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createServer } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import { bundle, controlDir, signalPath } from './bundle.mjs';
 import { ReloadError } from './errors.mjs';
 
@@ -88,7 +90,7 @@ export function register(name, source, include = []) {
 }
 
 /** 读取本地登记并核对固定身份，禁止从模型参数指定资源路径。 */
-export function load(name) {
+export function load(name, { restorePrevious = true } = {}) {
   const root = projectRoot(name);
   if (!existsSync(root)) throw new ReloadError('NOT_REGISTERED', '未登记该项目，请先在本机使用 register。');
   directory(home);
@@ -98,9 +100,13 @@ export function load(name) {
     throw new ReloadError('PROJECT_CHANGED', '项目登记与实际路径或标识不一致。');
   }
   const extension = path.join(root, 'extension');
-  if (!existsSync(extension) && existsSync(path.join(root, 'previous'))) {
-    directory(path.join(root, 'previous'));
-    renameSync(path.join(root, 'previous'), extension);
+  const previous = path.join(root, 'previous');
+  if (!existsSync(extension) && existsSync(previous)) {
+    if (!restorePrevious) {
+      throw new ReloadError('COPY_RECOVERY_NEEDED', '开发副本目录缺失，上一份副本仍在。请先核对现场，状态查询不会更改目录。');
+    }
+    directory(previous);
+    renameSync(previous, extension);
   }
   directory(extension);
   directory(path.join(extension, controlDir));
@@ -168,11 +174,31 @@ export function publish(project, next, signal) {
   }
 }
 
-/** 在同一路径替换信号，避免读到未写完的 JSON。 */
-export function signalBrowser(project, data) {
+/** 原子替换浏览器正在读取的请求文件，短暂占用时只重试文件改名。 */
+export async function signalBrowser(project, data) {
   directory(project.extension);
   directory(path.join(project.extension, controlDir));
-  replaceJson(path.join(project.extension, signalPath), data);
+  const filename = path.join(project.extension, signalPath);
+  // 临时文件放在副本外。即使命令异常退出，也不会被当成副本里的未知资源。
+  const temp = path.join(project.root, 'request.' + randomUUID() + '.tmp');
+  const backoffMs = [20, 40, 80, 160, 320];
+  await writeFile(temp, JSON.stringify(data, null, 2) + '\n', { flag: 'wx' });
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try { await rename(temp, filename); return; }
+      catch (error) {
+        if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+        if (attempt >= backoffMs.length) {
+          throw new ReloadError('REQUEST_FILE_BUSY', '浏览器请求文件暂时无法替换，当前请求未写入。请检查目录是否被占用。');
+        }
+        await delay(backoffMs[attempt]);
+      }
+    }
+  } catch (error) {
+    // 只清理本轮临时文件，保留原来的请求文件和真正的写入错误。
+    await unlink(temp).catch(() => {});
+    throw error;
+  }
 }
 
 /** 保存配对和待确认标识，保留上次已核实的浏览器身份。 */
@@ -185,8 +211,9 @@ export function saveState(project, state) {
  * 以系统本地管道串行化同一项目的更新。命令异常退出时系统释放管道。
  * @param {string} name 已登记的项目别名。
  * @param {Function} operation 持锁期间执行的操作。
+ * @param {{restorePrevious?:boolean}} [loadOptions] 只读检查应关闭目录还原。
  */
-export async function exclusive(name, operation) {
+export async function exclusive(name, operation, loadOptions) {
   const key = createHash('sha256').update(projectRoot(name).toLowerCase()).digest('hex').slice(0, 32);
   const pipe = process.platform === 'win32' ? '\\\\.\\pipe\\extension_reload_' + key : '\0extension_reload_' + key;
   const mutex = createServer((socket) => socket.destroy());
@@ -195,6 +222,6 @@ export async function exclusive(name, operation) {
       ? new ReloadError('BUSY', '已有同一项目的更新正在进行。') : err));
     mutex.listen(pipe, resolve);
   });
-  try { return await operation(load(name)); }
+  try { return await operation(load(name, loadOptions)); }
   finally { await new Promise((resolve) => mutex.close(resolve)); }
 }

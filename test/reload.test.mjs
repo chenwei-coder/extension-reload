@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, renameSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,6 +12,7 @@ const root = mkdtempSync(path.join(os.tmpdir(), 'extension_reload_units_'));
 process.env.EXTENSION_RELOAD_HOME = path.join(root, 'projects');
 const { register, load, names } = await import('../src/project.mjs');
 const { reload } = await import('../src/reload.mjs');
+const { status } = await import('../src/status.mjs');
 
 function createSource(name, worker = true) {
   const folder = path.join(root, name);
@@ -81,13 +83,17 @@ test('离线、取消和并发不会替换目录，释放本地端口与锁', as
   const controller = new AbortController();
   const first = reload('offline', { signal: controller.signal, timeoutMs: 2000 });
   const signal = await waitSignal(target);
-  try { await assert.rejects(reload('offline', { timeoutMs: 100 }), { code: 'BUSY' }); }
+  try {
+    await assert.rejects(reload('offline', { timeoutMs: 100 }), { code: 'BUSY' });
+    await assert.rejects(status('offline'), { code: 'BUSY' });
+  }
   finally {
     controller.abort();
     await assert.rejects(first, { code: 'CANCELLED' });
   }
   await assert.rejects(receipt(target, signal, randomUUID()));
-  await assert.rejects(reload('offline', { timeoutMs: 150 }), { code: 'OFFLINE' });
+  await assert.rejects(reload('offline', { timeoutMs: 150 }), (error) =>
+    error.code === 'OFFLINE' && error.message.includes('[DEV offline]') && error.message.includes(target.id));
   assert.deepEqual(readSignal(target), {});
   assert.equal(load('offline').current.build, target.current.build);
 });
@@ -98,8 +104,9 @@ test('错误来源、旧回执、不同配置和同一后台无法确认，断�
   const target = load('recover');
   const profile = randomUUID();
   const boot = randomUUID();
-  const first = reload(target.name, { timeoutMs: 900 });
-  const expected = assert.rejects(first, { code: 'UNCONFIRMED' });
+  const first = reload(target.name, { timeoutMs: 5000 });
+  const expected = assert.rejects(first, (error) =>
+    error.code === 'UNCONFIRMED' && error.message.includes('9.1') && error.message.includes(target.current.version));
   const signal = await waitSignal(target);
   assert.equal((await receipt(target, signal, profile, {}, 'http://127.0.0.1')).status, 403);
   assert.equal((await receipt(target, signal, profile, { nonce: 'old' })).status, 403);
@@ -113,7 +120,11 @@ test('错误来源、旧回执、不同配置和同一后台无法确认，断�
   await expected;
   const pending = load(target.name).current.build;
   writeFileSync(path.join(source, 'main.js'), 'const label = 2;');
-  const second = reload(target.name, { timeoutMs: 2000 });
+  const beforeRecovery = await status(target.name);
+  assert.equal(beforeRecovery.recordedBrowserState, 'pending');
+  assert.equal(beforeRecovery.copy.build, pending);
+  assert.equal(beforeRecovery.sourceChanged, true);
+  const second = reload(target.name, { timeoutMs: 5000 });
   const fresh = await waitSignal(target);
   assert.notEqual(fresh.nonce, signal.nonce);
   const response = await receipt(target, fresh, profile);
@@ -123,6 +134,43 @@ test('错误来源、旧回执、不同配置和同一后台无法确认，断�
   assert.equal(result.build, pending);
   assert.equal(load(target.name).current.build, pending);
   assert.deepEqual(readSignal(target), {});
+  const afterRecovery = await status(target.name);
+  assert.equal(afterRecovery.recordedBrowserState, 'confirmed');
+  assert.equal(afterRecovery.copy.build, pending);
+  assert.equal(afterRecovery.sourceChanged, true);
+});
+
+test('状态命令可发现同版本源码改动，不写入开发副本或浏览器状态', async () => {
+  const source = createSource('inspect');
+  const target = register('inspect', source);
+  const initial = await status('inspect');
+  assert.equal(initial.recordedBrowserState, 'unrecorded');
+  assert.equal(initial.sourceChanged, false);
+  writeFileSync(path.join(source, 'main.js'), 'const label = 2;');
+  const cli = path.resolve(import.meta.dirname, '../src/cli.mjs');
+  const changed = JSON.parse(execFileSync(process.execPath, [cli, 'status', 'inspect'], { encoding: 'utf8' }));
+  assert.equal(changed.source.version, changed.copy.version);
+  assert.equal(changed.sourceChanged, true);
+  assert.deepEqual(changed.copy, initial.copy);
+  assert.equal(changed.recordedBrowserState, 'unrecorded');
+  assert.equal(existsSync(load('inspect').statePath), false);
+  assert.deepEqual(readSignal(target), {});
+
+  writeFileSync(path.join(source, 'main.js'), 'function {');
+  const invalid = await status('inspect');
+  assert.equal(invalid.source.code, 'INVALID_SOURCE');
+  assert.equal(invalid.sourceChanged, null);
+  assert.deepEqual(invalid.copy, initial.copy);
+});
+
+test('状态查询不还原缺失的开发目录', async () => {
+  const target = register('missingcopy', createSource('missingcopy'));
+  const { root } = load(target.project);
+  const previous = path.join(root, 'previous');
+  renameSync(target.extension, previous);
+  await assert.rejects(status(target.project), { code: 'COPY_RECOVERY_NEEDED' });
+  assert.equal(existsSync(target.extension), false);
+  assert.equal(existsSync(previous), true);
 });
 
 test('旧副本混入未知文件时保留原件并拒绝覆盖', async () => {
